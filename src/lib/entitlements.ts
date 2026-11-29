@@ -207,6 +207,7 @@ export type ModuleKey =
   | "premium-research"
   | "critical-materials"
   | "critical-materials-library"
+  | "critical-materials-intel"
   | "commodity-alerts"
   | "analytics"
   | "professional-workflows";
@@ -275,6 +276,14 @@ export const MODULES: Record<ModuleKey, ModuleEntitlement> = {
     label: "Critical Materials — Full Library",
     requiredTier: "basic",
     description: `Beyond the free preview of the first ${MATERIALS_FREE_PREVIEW_COUNT} materials, the full Critical Materials library — every tracked material with live reference prices, risk pulse and intelligence — is included with the GeoMoney Basic subscription.`,
+    previewForLowerTiers: true,
+  },
+  "critical-materials-intel": {
+    key: "critical-materials-intel",
+    label: "Critical Materials — Live Intelligence",
+    requiredTier: "basic",
+    description:
+      "The live intelligence panels — What Moved Today, the early-warning board and benchmark movers — are included with the GeoMoney Basic subscription.",
     previewForLowerTiers: true,
   },
   "commodity-alerts": {

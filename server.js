@@ -341,11 +341,15 @@ app.prepare().then(() => {
     setInterval(runTickerSync, 60 * 1000);
   }, 5000);
 
-  // Run news sync immediately on startup, then every hour
+  // Run news sync immediately on startup (so a fresh boot always has
+  // content), then twice daily at the fixed article-sync times:
+  // 9:00 AM IST = 03:30 UTC (morning) and 3:00 PM IST = 09:30 UTC (afternoon).
   setTimeout(() => {
     runNewsSync();
-    setInterval(runNewsSync, 60 * 60 * 1000);
   }, 15000); // wait 15s after boot before first sync
+
+  scheduleDailyAt(3, 30, "News/article sync (morning)", runNewsSync);
+  scheduleDailyAt(9, 30, "News/article sync (afternoon)", runNewsSync);
 
   // Coal desk sync — refresh EIA basin benchmarks + force-regenerate the AI
   // brief cache. EIA publishes weekly; the AI brief TTL is 4 hours. Vessels

@@ -29,7 +29,7 @@ subscription logic:
   (`src/components/BillingCenter.tsx`).
 - `MODULES` — registry mapping a feature/module key to its `requiredTier`
   (e.g. `critical-materials -> advanced`, `critical-materials-library -> basic`,
-  `energy-hub -> basic`, `aperture -> basic`).
+  `critical-materials-intel -> basic`, `energy-hub -> basic`, `aperture -> basic`).
 - `buildGateState(moduleKey, viewerTier)` — produces the locked/preview presentation:
   badge, title, message and the correct primary CTA (Get Basic / Notify Me /
   Request Early Access). Basic gates state explicitly that the Basic pack must be
@@ -86,6 +86,10 @@ Stripe subscription). Platform admins (`role: "admin"`) resolve as full access
   (`guestRegisterPrompt`, CTA -> `/auth/register`); signed-in free viewers get
   the **Get Basic** checkout CTA. Basic and above see the full list;
   `/materials/[symbol]` detail pages stay public.
+- The live intelligence panels on `/materials` — What Moved Today, the
+  Early-Warning Board and Benchmark Movers — are Basic (module
+  `critical-materials-intel`): guest/free viewers see the real content
+  blurred behind the unlock panel (`mode="overlay"`, `guestRegisterPrompt`).
 
 Gates are rendered with `src/components/entitlement/TierGate.tsx`
 (`mode="overlay"` keeps a blurred, non-interactive preview behind the lock;
@@ -103,6 +107,7 @@ Currently wired gates:
 | `/materials/[symbol]` — Pro Features sidebar | professional-workflows | Pro panel + Request Early Access (no checkout) |
 | `/materials` — module tier note | critical-materials | Notify Me |
 | `/materials` — full library grid | critical-materials-library | First `MATERIALS_FREE_PREVIEW_COUNT` (3) results visible for guest/free; remainder hidden behind the Basic paywall panel (Register for guests / Get Basic for free accounts); Basic+ see all |
+| `/materials` — live intelligence panels (What Moved Today, Early-Warning Board, Benchmark Movers) | critical-materials-intel | Basic lock (blurred overlay) for guest/free — Register CTA for guests, Get Basic for free accounts; full panels for Basic+ |
 | `/features/analytics` (+ instrument) | analytics | Advanced — Coming Soon + Notify Me |
 | `/world-monitor` (Geomoney Aperture) | aperture | Basic lock (replace) for guest/free; full monitor for Basic+; admins exempt |
 | `/energy/coal`, `/energy/fossil-energy`, `/energy/oil-and-gas`, `/energy/infrastructure` | energy-hub | Basic lock (replace) for guest/free; full desks for Basic+; admins exempt — the `/energy` hub overview stays open as "selected public access" |

@@ -350,8 +350,9 @@ export default function MaterialsPage() {
             <Lock className="mt-0.5 h-4 w-4 shrink-0 text-geo-gold" />
             <p className="text-sm leading-relaxed text-gray-300">
               Public material pages stay open to everyone, and free viewers can preview the
-              first {MATERIALS_FREE_PREVIEW_COUNT} materials below. The full{" "}
-              <span className="font-semibold text-geo-gold">Critical Materials library</span> is
+              first {MATERIALS_FREE_PREVIEW_COUNT} materials below. The live intelligence panels
+              and the full{" "}
+              <span className="font-semibold text-geo-gold">Critical Materials library</span> are
               included with{" "}
               <span className="font-semibold text-geo-gold">
                 GeoMoney Basic ({BASIC_PLAN.priceLabel})
@@ -417,39 +418,67 @@ export default function MaterialsPage() {
           </div>
         </div>
 
-        {/* C5 — What Moved Critical Materials Today? */}
-        {intelOverview && <WhatMovedToday events={intelOverview.whatMoved} />}
+        {/* C5 — What Moved Critical Materials Today? — Basic module: guests and
+            free viewers see the content blurred behind the unlock gate. */}
+        {intelOverview && (
+          <TierGate
+            module="critical-materials-intel"
+            mode="overlay"
+            guestRegisterPrompt
+            heading="What Moved Critical Materials Today?"
+          >
+            <WhatMovedToday events={intelOverview.whatMoved} />
+          </TierGate>
+        )}
 
-        {/* C2 + C4 — Early-warning status board */}
-        {intelOverview && <MaterialsStatusBoard board={intelOverview.board} />}
+        {/* C2 + C4 — Early-warning status board — Basic module (blurred for
+            guest/free). */}
+        {intelOverview && (
+          <TierGate
+            module="critical-materials-intel"
+            mode="overlay"
+            guestRegisterPrompt
+            heading="Early-Warning Board"
+          >
+            <MaterialsStatusBoard board={intelOverview.board} />
+          </TierGate>
+        )}
 
-        {/* Market movers (only when benchmark history exists) */}
+        {/* Market movers (only when benchmark history exists) — Basic module
+            (blurred for guest/free). */}
         {movers.length > 0 && (
-          <div className="mb-8 rounded-xl border border-white/10 bg-white/5 p-5">
-            <div className="flex items-center gap-2 mb-4">
-              <TrendingUp className="w-4 h-4 text-geo-gold" />
-              <h2 className="font-bold">Benchmark Movers</h2>
-              <span className="text-xs text-gray-500">latest vs previous observation</span>
-            </div>
-            <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              {movers.map((m) => (
-                <Link
-                  key={m.id ?? m.symbol}
-                  href={`/materials/${encodeURIComponent(m.symbol)}`}
-                  className="flex items-center justify-between p-3 bg-black/30 rounded-lg border border-white/10 hover:border-geo-gold/40 transition-colors"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span className="text-geo-gold font-bold">{m.symbol}</span>
-                    <div className="min-w-0">
-                      <div className="text-sm text-gray-200 truncate">{m.name}</div>
-                      <div className="text-xs text-gray-500 truncate">{m.benchmarkLabel}</div>
+          <TierGate
+            module="critical-materials-intel"
+            mode="overlay"
+            guestRegisterPrompt
+            heading="Benchmark Movers"
+          >
+            <div className="mb-8 rounded-xl border border-white/10 bg-white/5 p-5">
+              <div className="flex items-center gap-2 mb-4">
+                <TrendingUp className="w-4 h-4 text-geo-gold" />
+                <h2 className="font-bold">Benchmark Movers</h2>
+                <span className="text-xs text-gray-500">latest vs previous observation</span>
+              </div>
+              <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {movers.map((m) => (
+                  <Link
+                    key={m.id ?? m.symbol}
+                    href={`/materials/${encodeURIComponent(m.symbol)}`}
+                    className="flex items-center justify-between p-3 bg-black/30 rounded-lg border border-white/10 hover:border-geo-gold/40 transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="text-geo-gold font-bold">{m.symbol}</span>
+                      <div className="min-w-0">
+                        <div className="text-sm text-gray-200 truncate">{m.name}</div>
+                        <div className="text-xs text-gray-500 truncate">{m.benchmarkLabel}</div>
+                      </div>
                     </div>
-                  </div>
-                  <ChangeChip pct={m.priceChangePercent!} />
-                </Link>
-              ))}
+                    <ChangeChip pct={m.priceChangePercent!} />
+                  </Link>
+                ))}
+              </div>
             </div>
-          </div>
+          </TierGate>
         )}
 
         {/* Controls: search + sort */}
