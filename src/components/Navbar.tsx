@@ -110,12 +110,6 @@ export default function Navbar({ logoUrl }: NavbarProps) {
             >
               GeoMoney
             </span>
-            <span
-              className="notranslate hidden sm:inline-block text-[10px] font-bold tracking-widest text-yellow-400 border border-yellow-400/50 rounded px-1.5 py-0.5 bg-yellow-400/10"
-              translate="no"
-            >
-              BETA
-            </span>
           </Link>
 
           {/* Desktop Links */}
