@@ -9,9 +9,10 @@ export const dynamic = 'force-dynamic'
 const defaultRagSettings = {
   dailyPromptTemplate: '',
   weeklyPromptTemplate: '',
+  briefPromptTemplate: '',
   contextWindowSize: 10,
   temperature: 0.4,
-  maxTokens: 3500,
+  maxTokens: 4800,
   enabledDataSources: {
     articles: true,
     materials: true,

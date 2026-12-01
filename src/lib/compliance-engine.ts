@@ -4,7 +4,14 @@
 
 // ─── HARD BLOCK terms (auto-fail if present) ────────────────────────────────
 const HARD_BLOCK = [
-    /\b(buy|sell|trade|short(?:ing)?|long(?:ing)?)\b(?=.*\b(position|market|stock|fund|asset|commodit))/gi,
+    // Advisory verbs block only when a market-context word follows within the
+    // same sentence. "trade" is handled separately below — in this domain it is
+    // almost always a noun ("trade deal", "trade flows"), so matching it by
+    // proximity produced false redactions like "[content removed for compliance]
+    // flows and currency markets".
+    /\b(buy|sell|short(?:ing)?|long(?:ing)?)(?!-)\b(?=[^.!?\n]{0,100}\b(positions?|markets?|stocks?|funds?|assets?|commodit(?:y|ies))\b)/gi,
+    // "trade" only in advisory verb form: "trade the market", "trading stocks".
+    /\btrad(?:e|ing)\s+(?:(?:the|a|an|this|that|these|those|your|our)\s+)?(?:markets?|stocks?|shares?|commodit(?:y|ies)|assets?|funds?|futures?|positions?)\b/gi,
     /\bportfolio\b/gi,
     /\b(allocation|rebalancing|overweight|underweight)\b/gi,
     /\b(we recommend|recommendation|recommended)\b/gi,

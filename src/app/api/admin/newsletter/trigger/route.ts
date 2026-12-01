@@ -4,6 +4,7 @@ import { authOptions } from '@/lib/auth'
 import {
   generateWeeklyReport,
   generateDailyReport,
+  generateBriefReport,
   sendNewsletter,
 } from '@/lib/newsletter-service'
 
@@ -21,7 +22,7 @@ export async function POST(req: Request) {
 
     let subject: string
     let htmlContent: string
-    let reportType: 'daily' | 'weekly'
+    let reportType: 'daily' | 'weekly' | 'brief'
 
     if (type === 'daily-report') {
       ; ({ subject, htmlContent } = await generateDailyReport())
@@ -29,13 +30,18 @@ export async function POST(req: Request) {
     } else if (type === 'weekly-report') {
       ; ({ subject, htmlContent } = await generateWeeklyReport())
       reportType = 'weekly'
+    } else if (type === 'brief-report') {
+      ; ({ subject, htmlContent } = await generateBriefReport())
+      reportType = 'brief'
     } else {
-      return NextResponse.json({ error: 'Invalid type. Use "daily-report" or "weekly-report".' }, { status: 400 })
+      return NextResponse.json({ error: 'Invalid type. Use "daily-report", "weekly-report" or "brief-report".' }, { status: 400 })
     }
 
+    // The GeoMoney Brief is an email-only product (matches the scheduled
+    // Mon/Wed/Fri send); the other reports include the PDF attachment.
     const result = await sendNewsletter(subject, htmlContent, 'all', {
       reportType,
-      attachPdf: true,
+      attachPdf: reportType !== 'brief',
     })
 
     return NextResponse.json({

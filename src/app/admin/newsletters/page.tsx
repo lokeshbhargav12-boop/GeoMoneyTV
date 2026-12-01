@@ -86,6 +86,7 @@ interface TriggerState {
 interface RagContextSettings {
   dailyPromptTemplate: string;
   weeklyPromptTemplate: string;
+  briefPromptTemplate: string;
   contextWindowSize: number;
   temperature: number;
   maxTokens: number;
@@ -111,15 +112,16 @@ interface DebugInfo {
   generationTime?: number;
 }
 
-// Countdown hook
-function useCountdown(utcHour: number, utcMinute: number) {
+// Countdown hook — utcDays restricts the schedule to specific weekdays
+// (0=Sunday … 6=Saturday); undefined = every day.
+function useCountdown(utcHour: number, utcMinute: number, utcDays?: number[]) {
   const [countdown, setCountdown] = useState("--:--:--");
   const [nextRunIST, setNextRunIST] = useState("");
 
   useEffect(() => {
     function tick() {
       const now = new Date();
-      const next = new Date(
+      let next = new Date(
         Date.UTC(
           now.getUTCFullYear(),
           now.getUTCMonth(),
@@ -129,7 +131,16 @@ function useCountdown(utcHour: number, utcMinute: number) {
           0
         )
       );
-      if (next <= now) next.setUTCDate(next.getUTCDate() + 1);
+      if (next <= now) next = new Date(next.getTime() + 86_400_000);
+      if (utcDays && !utcDays.includes(next.getUTCDay())) {
+        for (let i = 1; i <= 7; i++) {
+          const candidate = new Date(next.getTime() + i * 86_400_000);
+          if (utcDays.includes(candidate.getUTCDay())) {
+            next = candidate;
+            break;
+          }
+        }
+      }
 
       setNextRunIST(
         next.toLocaleString("en-IN", {
@@ -152,7 +163,7 @@ function useCountdown(utcHour: number, utcMinute: number) {
     tick();
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
-  }, [utcHour, utcMinute]);
+  }, [utcHour, utcMinute, utcDays]);
 
   return { countdown, nextRunIST };
 }
@@ -186,9 +197,13 @@ export default function NewslettersPage() {
     loading: false,
     result: null,
   });
+  const [briefTrigger, setBriefTrigger] = useState<TriggerState>({
+    loading: false,
+    result: null,
+  });
 
   // Compose state
-  const [composeType, setComposeType] = useState<"daily" | "weekly">("weekly");
+  const [composeType, setComposeType] = useState<"daily" | "weekly" | "brief">("weekly");
   const [generating, setGenerating] = useState(false);
   const [sending, setSending] = useState(false);
   const [generatedSubject, setGeneratedSubject] = useState("");
@@ -197,8 +212,10 @@ export default function NewslettersPage() {
   const [testEmail, setTestEmail] = useState("");
   const [sendResult, setSendResult] = useState<string | null>(null);
 
-  // Daily Intelligence Report: 05:50 UTC = 11:20 AM IST
+  // Critical Materials Report: 05:50 UTC = 11:20 AM IST (daily)
   const { countdown, nextRunIST } = useCountdown(5, 50);
+  // The GeoMoney Brief: Mon / Wed / Fri 06:30 UTC = 12:00 PM IST
+  const briefSchedule = useCountdown(6, 30, [1, 3, 5]);
 
   // Test & Debug state
   const [selectedTestUser, setSelectedTestUser] = useState<string>("");
@@ -207,9 +224,10 @@ export default function NewslettersPage() {
   const [ragSettings, setRagSettings] = useState<RagContextSettings>({
     dailyPromptTemplate: "",
     weeklyPromptTemplate: "",
+    briefPromptTemplate: "",
     contextWindowSize: 10,
     temperature: 0.4,
-    maxTokens: 3500,
+    maxTokens: 4800,
     enabledDataSources: {
       articles: true,
       materials: true,
@@ -329,20 +347,29 @@ export default function NewslettersPage() {
     } catch {}
   }
 
-  async function handleTrigger(type: "daily-report" | "weekly-report") {
+  async function handleTrigger(
+    type: "daily-report" | "weekly-report" | "brief-report"
+  ) {
     const label =
       type === "daily-report"
         ? "Critical Materials Report"
-        : "Weekly Intelligence Report";
+        : type === "weekly-report"
+          ? "Weekly Intelligence Report"
+          : "GeoMoney Brief (free for all subscribers)";
+    const sendsPdf = type !== "brief-report";
     if (
       !confirm(
-        `Send the ${label} (with PDF attachment) to all ${activeCount} active subscribers now?`
+        `Send the ${label} ${sendsPdf ? "(email + PDF) " : "(email only) "}to all ${activeCount} active subscribers now?`
       )
     )
       return;
 
     const setState =
-      type === "daily-report" ? setDailyTrigger : setWeeklyTrigger;
+      type === "daily-report"
+        ? setDailyTrigger
+        : type === "weekly-report"
+          ? setWeeklyTrigger
+          : setBriefTrigger;
     setState({ loading: true, result: null });
 
     try {
@@ -357,7 +384,7 @@ export default function NewslettersPage() {
         loading: false,
         result: {
           ok: true,
-          msg: `Sent to ${data.sentCount}/${data.totalRecipients} subscribers (${data.reportType} report with PDF).`,
+          msg: `Sent to ${data.sentCount}/${data.totalRecipients} subscribers (${data.reportType} report${sendsPdf ? " with PDF" : " — email only"}).`,
         },
       });
       fetchSentReports();
@@ -426,7 +453,15 @@ export default function NewslettersPage() {
         }),
       });
       const data = await safeJson(res);
-      if (!res.ok) throw new Error(data.error || "Generation failed");
+      if (!res.ok) {
+        // Keep the debug panel useful on failures too: show the prompt, raw
+        // response and errors so the admin can see why nothing was produced.
+        if (data.debug) {
+          setDebugInfo(data.debug);
+          setShowDebugPanel(true);
+        }
+        throw new Error(data.error || "Generation failed");
+      }
       
       setGeneratedSubject(data.subject);
       setGeneratedHtml(data.htmlContent);
@@ -459,6 +494,7 @@ export default function NewslettersPage() {
           subject: generatedSubject,
           htmlContent: generatedHtml,
           testEmail,
+          reportType: composeType,
         }),
       });
       const data = await safeJson(res);
@@ -488,6 +524,7 @@ export default function NewslettersPage() {
           subject: generatedSubject,
           htmlContent: generatedHtml,
           recipients: "all",
+          reportType: composeType,
         }),
       });
       const data = await safeJson(res);
@@ -538,7 +575,8 @@ export default function NewslettersPage() {
           Newsletter Management
         </h1>
         <p className="mt-2 text-gray-400">
-          Critical Materials & Weekly Intelligence reports with PDF attachments
+          Critical Materials, Weekly Intelligence &amp; The GeoMoney Brief — the
+          Brief is free for all subscribers
         </p>
       </div>
 
@@ -552,7 +590,7 @@ export default function NewslettersPage() {
           </span>
         </div>
 
-        <div className="grid md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-white/10">
+        <div className="grid md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-white/10">
           {/* Critical Materials Report */}
           <div className="p-6 space-y-4">
             <div className="flex items-center gap-2">
@@ -702,6 +740,75 @@ export default function NewslettersPage() {
                 className={`text-xs px-3 py-2 rounded-lg ${weeklyTrigger.result.ok ? "bg-green-500/10 text-green-400 border border-green-500/20" : "bg-red-500/10 text-red-400 border border-red-500/20"}`}
               >
                 {weeklyTrigger.result.msg}
+              </div>
+            )}
+          </div>
+
+          {/* The GeoMoney Brief */}
+          <div className="p-6 space-y-4">
+            <div className="flex items-center gap-2">
+              <FileText className="w-4 h-4 text-amber-300" />
+              <span className="text-sm font-semibold text-white">
+                The GeoMoney Brief
+              </span>
+              <span className="ml-auto text-[10px] bg-amber-500/15 text-amber-300 border border-amber-500/25 px-2 py-0.5 rounded-full font-medium tracking-wide">
+                AUTO &middot; FREE FOR ALL
+              </span>
+            </div>
+
+            <div className="flex items-end gap-8">
+              <div>
+                <div className="text-[11px] text-gray-500 mb-1 uppercase tracking-wider">
+                  Next Run (IST)
+                </div>
+                <div className="text-base font-bold text-white">
+                  {briefSchedule.nextRunIST || "12:00 PM"}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-gray-500 mb-1 uppercase tracking-wider">
+                  Countdown
+                </div>
+                <div className="text-2xl font-mono font-bold text-amber-300 tracking-widest tabular-nums">
+                  {briefSchedule.countdown}
+                </div>
+              </div>
+            </div>
+
+            <p className="text-[11px] text-gray-500">
+              Short situational briefing — the read, what matters now, market
+              snapshot, watch next. Sent free to all subscribers, email only.
+            </p>
+
+            <div className="flex items-center gap-1.5 text-[11px] text-gray-500">
+              <Calendar className="w-3.5 h-3.5" />
+              Fires Mon, Wed &amp; Fri at 06:30 UTC (12:00 PM IST)
+            </div>
+
+            <button
+              onClick={() => handleTrigger("brief-report")}
+              disabled={briefTrigger.loading || activeCount === 0}
+              className="flex items-center gap-2 px-4 py-2 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/30 rounded-lg text-amber-300 text-sm font-medium transition-all disabled:opacity-40"
+            >
+              {briefTrigger.loading ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  Generating &amp; Sending...
+                </>
+              ) : (
+                <>
+                  <Zap className="w-3.5 h-3.5" />
+                  Send Now (email) &middot; {activeCount} subscriber
+                  {activeCount !== 1 ? "s" : ""}
+                </>
+              )}
+            </button>
+
+            {briefTrigger.result && (
+              <div
+                className={`text-xs px-3 py-2 rounded-lg ${briefTrigger.result.ok ? "bg-green-500/10 text-green-400 border border-green-500/20" : "bg-red-500/10 text-red-400 border border-red-500/20"}`}
+              >
+                {briefTrigger.result.msg}
               </div>
             )}
           </div>
@@ -948,12 +1055,13 @@ export default function NewslettersPage() {
               Generate AI Report
             </h2>
             <p className="text-sm text-gray-400 mb-4">
-              Choose a report type then generate. Both use the compliance engine
-              and can be sent as PDF attachments.
+              Choose a report type then generate. All three run the compliance
+              engine; Critical Materials and Weekly include a PDF attachment, the
+              Brief is email only.
             </p>
 
             {/* Report type selector */}
-            <div className="flex gap-3 mb-5">
+            <div className="flex flex-col lg:flex-row gap-3 mb-5">
               <button
                 onClick={() => setComposeType("daily")}
                 className={`flex-1 rounded-lg border p-4 text-left transition-all ${composeType === "daily" ? "border-purple-500/50 bg-purple-500/10" : "border-white/10 bg-white/5 hover:bg-white/10"}`}
@@ -984,17 +1092,37 @@ export default function NewslettersPage() {
                   snapshot
                 </p>
               </button>
+              <button
+                onClick={() => setComposeType("brief")}
+                className={`flex-1 rounded-lg border p-4 text-left transition-all ${composeType === "brief" ? "border-amber-500/50 bg-amber-500/10" : "border-white/10 bg-white/5 hover:bg-white/10"}`}
+              >
+                <div className="flex items-center gap-2 mb-1">
+                  <FileText className="w-4 h-4 text-amber-300" />
+                  <span className="text-sm font-semibold text-white">
+                    The GeoMoney Brief
+                  </span>
+                </div>
+                <p className="text-xs text-gray-500">
+                  Three times a week briefing — the read, what matters now, watch
+                  next. Free for all subscribers
+                </p>
+              </button>
             </div>
 
             <button
               onClick={handleGenerate}
               disabled={generating}
-              className={`flex items-center gap-2 rounded-lg px-6 py-3 font-medium text-white transition-colors disabled:opacity-50 ${composeType === "daily" ? "bg-purple-600 hover:bg-purple-700" : "bg-blue-600 hover:bg-blue-700"}`}
+              className={`flex items-center gap-2 rounded-lg px-6 py-3 font-medium text-white transition-colors disabled:opacity-50 ${composeType === "daily" ? "bg-purple-600 hover:bg-purple-700" : composeType === "weekly" ? "bg-blue-600 hover:bg-blue-700" : "bg-amber-600 hover:bg-amber-700"}`}
             >
               {generating ? (
                 <>
                   <RefreshCw className="w-4 h-4 animate-spin" />
-                  Generating {composeType === "daily" ? "Daily" : "Weekly"}{" "}
+                  Generating{" "}
+                  {composeType === "daily"
+                    ? "Critical Materials"
+                    : composeType === "weekly"
+                      ? "Weekly"
+                      : "Brief"}{" "}
                   Report...
                 </>
               ) : (
@@ -1003,7 +1131,9 @@ export default function NewslettersPage() {
                   Generate{" "}
                   {composeType === "daily"
                     ? "Critical Materials"
-                    : "Weekly Intelligence"}{" "}
+                    : composeType === "weekly"
+                      ? "Weekly Intelligence"
+                      : "GeoMoney Brief"}{" "}
                   Report
                 </>
               )}
@@ -1159,6 +1289,16 @@ export default function NewslettersPage() {
                   >
                     Weekly Intelligence
                   </button>
+                  <button
+                    onClick={() => setComposeType("brief")}
+                    className={`flex-1 rounded-lg border px-4 py-2 text-sm font-medium transition-all ${
+                      composeType === "brief"
+                        ? "border-amber-500/50 bg-amber-500/20 text-amber-300"
+                        : "border-white/10 bg-white/5 text-gray-400 hover:bg-white/10"
+                    }`}
+                  >
+                    The Brief
+                  </button>
                 </div>
               </div>
             </div>
@@ -1285,7 +1425,7 @@ export default function NewslettersPage() {
                   onChange={(e) =>
                     setRagSettings((prev) => ({
                       ...prev,
-                      maxTokens: parseInt(e.target.value) || 3500,
+                      maxTokens: parseInt(e.target.value) || 4800,
                     }))
                   }
                   className="w-full rounded-lg border border-white/10 bg-black/50 px-4 py-2 text-white focus:outline-none focus:border-geo-gold/50"
@@ -1345,6 +1485,23 @@ export default function NewslettersPage() {
                   className="w-full rounded-lg border border-white/10 bg-black/50 px-4 py-2 text-white placeholder-gray-500 focus:outline-none focus:border-geo-gold/50 font-mono text-sm"
                 />
               </div>
+              <div>
+                <label className="block text-sm font-medium text-gray-400 mb-2">
+                  Brief Prompt Template
+                </label>
+                <textarea
+                  value={ragSettings.briefPromptTemplate}
+                  onChange={(e) =>
+                    setRagSettings((prev) => ({
+                      ...prev,
+                      briefPromptTemplate: e.target.value,
+                    }))
+                  }
+                  placeholder="Leave empty to use default prompt..."
+                  rows={4}
+                  className="w-full rounded-lg border border-white/10 bg-black/50 px-4 py-2 text-white placeholder-gray-500 focus:outline-none focus:border-geo-gold/50 font-mono text-sm"
+                />
+              </div>
             </div>
           </div>
 
@@ -1360,11 +1517,17 @@ export default function NewslettersPage() {
               Generate a test newsletter with debug information. This will show you 
               the raw prompt, data context, and AI response for debugging purposes.
             </p>
+            <p className="text-xs text-gray-500 mb-4">
+              Runs the exact production pipeline — same prompt (compliance + editorial
+              standard), same live data, same email template — so the preview is what
+              subscribers would receive. If the AI output is incomplete, generation
+              fails with the reason and nothing is sent.
+            </p>
             <button
               onClick={handleTestGenerate}
               disabled={testGenerationLoading}
               className={`flex items-center gap-2 rounded-lg px-6 py-3 font-medium text-white transition-colors disabled:opacity-50 ${
-                composeType === "daily" ? "bg-purple-600 hover:bg-purple-700" : "bg-blue-600 hover:bg-blue-700"
+                composeType === "daily" ? "bg-purple-600 hover:bg-purple-700" : composeType === "weekly" ? "bg-blue-600 hover:bg-blue-700" : "bg-amber-600 hover:bg-amber-700"
               }`}
             >
               {testGenerationLoading ? (
@@ -1569,6 +1732,10 @@ export default function NewslettersPage() {
               <div className="rounded-md bg-black/30 border border-white/10 p-3 mb-4">
                 <p className="text-sm text-gray-400">Subject:</p>
                 <p className="text-white font-medium">{generatedSubject}</p>
+                <p className="text-xs text-gray-500 mt-1">
+                  Production template — subscribers receive this email with the PDF
+                  report attached.
+                </p>
               </div>
               {showPreview && (
                 <div className="rounded-lg border border-white/10 overflow-hidden max-h-[600px] overflow-y-auto">

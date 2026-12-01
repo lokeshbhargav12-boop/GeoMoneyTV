@@ -23,6 +23,12 @@
   .note { background: #141414; border: 1px solid #262626; border-radius: 10px; padding: 14px 18px; color: #aaa; font-size: 13.5px; margin-bottom: 32px; }
   .note b { color: #e8c85a; }
   a { color: #e8c85a; }
+  @media print {
+    figure { break-inside: avoid; break-after: page; }
+    figure:last-of-type { break-after: auto; }
+    figure img { width: auto; max-width: 100%; max-height: 9.2in; display: block; margin: 0 auto; }
+    figcaption { text-align: center; }
+  }
 </style>
 </head>
 <body>

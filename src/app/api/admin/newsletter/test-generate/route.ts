@@ -5,6 +5,18 @@ import { prisma } from '@/lib/prisma'
 import { getAiModel } from '@/lib/get-ai-model'
 import { COMPLIANCE_PROMPT, enforceCompliance } from '@/lib/compliance-engine'
 import {
+  assertReportContentUsable,
+  buildBriefHtml,
+  buildBriefReportPrompt,
+  buildDailyReportHtml,
+  buildDailyReportPrompt,
+  buildWeeklyReportHtml,
+  buildWeeklyReportPrompt,
+  EDITORIAL_STANDARD,
+  formatTickerLevel,
+  parseAiJson,
+} from '@/lib/newsletter-service'
+import {
   formatArticlesForPrompt,
   formatMaterialsForPrompt,
   formatTickersForPrompt,
@@ -19,6 +31,7 @@ export const maxDuration = 300
 interface RagContextSettings {
   dailyPromptTemplate?: string
   weeklyPromptTemplate?: string
+  briefPromptTemplate?: string
   contextWindowSize?: number
   temperature?: number
   maxTokens?: number
@@ -98,7 +111,7 @@ async function buildDataContext(
         where: { email: user?.email || '' },
       })
       
-      if (subscriber?.materialPreferences) {
+      if (context.userPreferences && subscriber?.materialPreferences) {
         try {
           context.userPreferences.materialPreferences = JSON.parse(subscriber.materialPreferences)
         } catch {
@@ -115,8 +128,11 @@ async function buildDataContext(
 }
 
 // Modular helper: build prompt
+// The default branches use the SAME prompt builders as the production
+// generators, so a test preview is generated under identical instructions
+// (compliance + editorial standard + live data) to what subscribers receive.
 function buildPrompt(
-  type: 'daily' | 'weekly',
+  type: 'daily' | 'weekly' | 'brief',
   dataContext: any,
   ragSettings: RagContextSettings = {},
   userPreferences?: any
@@ -140,8 +156,9 @@ Material Preferences: ${JSON.stringify(userPreferences.materialPreferences || {}
     : ''
 
   // Check for custom template
-  const customTemplate = type === 'daily' 
-    ? ragSettings.dailyPromptTemplate 
+  const customTemplate =
+    type === 'daily' ? ragSettings.dailyPromptTemplate
+    : type === 'brief' ? ragSettings.briefPromptTemplate
     : ragSettings.weeklyPromptTemplate
 
   if (customTemplate && customTemplate.trim()) {
@@ -149,107 +166,22 @@ Material Preferences: ${JSON.stringify(userPreferences.materialPreferences || {}
     return customTemplate
       .replace('{{PUBLICATION_DATE}}', publicationDate)
       .replace('{{COMPLIANCE_PROMPT}}', COMPLIANCE_PROMPT)
+      .replace('{{EDITORIAL_STANDARD}}', EDITORIAL_STANDARD)
       .replace('{{ARTICLES}}', articlesCtx)
       .replace('{{MATERIALS}}', materialsCtx)
       .replace('{{TICKERS}}', tickersCtx)
       .replace('{{USER_CONTEXT}}', userCtx)
   }
 
-  // Default prompts
-  if (type === 'daily') {
-    return `You are a senior critical materials and geopolitical intelligence analyst for GeoMoney. Today is ${publicationDate}.
-
-${COMPLIANCE_PROMPT}
-
-Your task: write the GeoMoney Daily Materials Intelligence Report in structured JSON. This report focuses on CRITICAL MATERIALS (rare earths, strategic minerals) and how geopolitical events affect their supply chains, pricing, and strategic importance.
-
-${userCtx}
-
-LIVE DATA
-=========
-CRITICAL MATERIALS (rare earths, strategic minerals — the PRIMARY focus):
-${materialsCtx}
-
-LATEST ARTICLES (for geopolitical context):
-${articlesCtx}
-
-MARKET TICKERS (for broader context):
-${tickersCtx}
-
-OUTPUT FORMAT — respond ONLY with valid JSON, no markdown fences, no extra keys:
-{
-  "dailyThesis": "2-3 sentence paragraph. What is the primary system dynamic affecting critical materials today? What supply chain, policy, or geopolitical channel is most active?",
-  "executiveSummary": "3-4 sentence paragraph. Overview of today's critical materials environment: price behavior, supply chain signals, policy developments, and geopolitical transmission effects.",
-  "materialHighlights": [
-    {
-      "name": "Material Name (Symbol) — select only from the supplied materials",
-      "supplyChainStatus": "1-2 sentences on supply chain conditions, concentration risk, processing bottlenecks",
-      "geopoliticalExposure": "1-2 sentences on how current geopolitical dynamics affect this material"
-    }
-  ],
-  "supplyChainAnalysis": "2-3 sentences. What is the current state of global rare earth and strategic material supply chains? Processing concentration, export controls, stockpiling activity.",
-  "policyWatch": "2-3 sentences. Any relevant policy developments: export controls, quota changes, trade restrictions, strategic stockpiling announcements, or regulatory shifts.",
-  "geopoliticalTransmission": "2-3 sentences. How are current geopolitical events (from articles) transmitting into critical materials markets? Which transmission channel is most active?",
-  "scenarioDaily": "2-3 sentences. Under current conditions, what is the most likely near-term path for critical materials? What would change this trajectory?",
-  "watchpoints": ["watchpoint 1", "watchpoint 2", "watchpoint 3", "watchpoint 4", "watchpoint 5"]
-}`
-  }
-
-  // Weekly report: use available observations rather than placeholders for
-  // proxy symbols that are not configured in the site's ticker feed.
-  const keyLevels = selectMarketSnapshotTickers(dataContext.tickers || [])
-    .map((t) => {
-      const change = t.change != null ? ` (${t.change >= 0 ? '+' : ''}${t.change.toFixed(2)})` : ''
-      return `${t.symbol} $${t.price.toFixed(2)}${change}`
-    })
-    .join(', ') || 'No current market observations available'
-
-  return `You are a senior geopolitical and financial intelligence analyst for GeoMoney, a premium geopolitical intelligence platform. Today is ${publicationDate}.
-
-${COMPLIANCE_PROMPT}
-
-Your task: write the dynamic text sections of the GeoMoney Weekly Intelligence Report in structured JSON. Each field must be concise, analytical, data-grounded, and professional — not generic filler. Draw directly from the live data below.
-
-${userCtx}
-
-LIVE DATA
-=========
-LATEST ARTICLES (geopolitical events, market developments):
-${articlesCtx}
-
-CRITICAL MATERIALS (rare earths, strategic minerals):
-${materialsCtx}
-
-MARKET TICKERS:
-${tickersCtx}
-
-KEY LEVELS: ${keyLevels}
-
-OUTPUT FORMAT — respond ONLY with valid JSON, no markdown fences, no extra keys:
-{
-  "weeklyThesis": "2-3 sentence paragraph. Identify the primary geopolitical transmission channel active this week, which secondary channels are building pressure, and the central analytical question for the next reporting window.",
-  "executiveSummaryPara1": "Paragraph describing the week's dominant operating environment and the 3 reinforcing dynamics.",
-  "executiveSummaryPara2": "Paragraph focused on the primary geopolitical theater and how energy-linked assets are behaving.",
-  "executiveSummaryPara3": "Paragraph on critical materials opacity and any secondary geopolitical layer forming outside the primary theater.",
-  "executiveSummaryConclusion": "One sentence central analytical conclusion for the week.",
-  "snapshotEnergy": "2-3 sentences. How are energy-linked assets behaving? What does price action tell us about embedded disruption risk vs. resolved market view?",
-  "snapshotMaterials": "2-3 sentences. State of rare earth and strategic material pricing — transparency issues, processing concentration, policy sensitivity.",
-  "snapshotCurrency": "2-3 sentences. What does currency and capital flow behavior indicate? Selective defensive preference or broad-based risk aversion?",
-  "marketSnapshotReadthrough": "2-3 sentences. Based on relative moves this week, which stress channel is leading, which is lagging, and what does currency behavior indicate?",
-  "keyDevelopment1Title": "Short title for development 1",
-  "keyDevelopment1Body": "2-3 sentences expanding on the primary geopolitical driver and its market transmission mechanism.",
-  "keyDevelopment2Title": "Short title for development 2",
-  "keyDevelopment2Body": "2-3 sentences on a secondary geopolitical actor benefiting from or shaping the current environment.",
-  "keyDevelopment3Title": "Short title for development 3",
-  "keyDevelopment3Body": "2-3 sentences on a regional tension or alignment shift that merits strategic attention.",
-  "keyDevelopment4Title": "Short title for development 4",
-  "keyDevelopment4Body": "2-3 sentences on a cross-cutting risk multiplier (cyber, logistics, sanctions, etc.).",
-  "scenarioBaseline": "3 sentences. What is the most likely path — localized persistence without decisive change?",
-  "scenarioEscalation": "3 sentences. What triggers escalation and what does it look like across energy, materials, and capital flows?",
-  "scenarioDeescalation": "3 sentences. What does a moderation path look like and what structural limits remain on normalization?",
-  "scenarioCriticalMaterials": "3 sentences. Independent of military escalation, what policy or supply-chain triggers could reprice strategic materials rapidly?",
-  "watchpoints": ["watchpoint 1", "watchpoint 2", "watchpoint 3", "watchpoint 4", "watchpoint 5", "watchpoint 6", "watchpoint 7"]
-}`
+  // Default prompts — identical to the production generators. The selected
+  // test user's profile is injected through the shared builder so the JSON
+  // output format stays intact.
+  const shared = { publicationDate, articlesCtx, materialsCtx, tickersCtx, userCtx }
+  return type === 'daily'
+    ? buildDailyReportPrompt(shared)
+    : type === 'brief'
+      ? buildBriefReportPrompt(shared)
+      : buildWeeklyReportPrompt(shared)
 }
 
 // Modular helper: call AI with retry
@@ -257,7 +189,7 @@ async function callAI(
   prompt: string,
   temperature: number = 0.4,
   maxTokens: number = 3500
-): Promise<{ response: any; rawContent: string; errors: string[] }> {
+): Promise<{ response: Record<string, any>; rawContent: string; errors: string[] }> {
   const apiKey = process.env.OPENROUTER_API_KEY
   if (!apiKey) {
     throw new Error('OpenRouter API key not configured')
@@ -297,21 +229,26 @@ async function callAI(
       }
 
       const data = await res.json()
-      const rawContent = data.choices?.[0]?.message?.content || '{}'
-      
-      // Try to parse JSON
-      let parsed = {}
-      try {
-        const cleaned = rawContent.replace(/^```json?\s*/i, '').replace(/\s*```$/i, '').trim()
-        parsed = JSON.parse(cleaned)
-      } catch (parseErr: any) {
-        errors.push(`JSON parse error: ${parseErr.message}. Raw response truncated to 500 chars.`)
-        // Return partial data
-        return { 
-          response: { _raw: rawContent.slice(0, 500) }, 
-          rawContent, 
-          errors 
+      const rawContent = data.choices?.[0]?.message?.content || ''
+
+      if (!rawContent.trim()) {
+        // Some routed models (reasoning models in particular) return empty
+        // content. Retry instead of rendering a blank report.
+        errors.push(`Attempt ${attempt + 1}: AI returned an empty response (model: ${aiModel}).`)
+        if (attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)))
+          continue
         }
+        return { response: {}, rawContent, errors }
+      }
+
+      // Tolerant parse — same parser as production (strips fences, extracts the
+      // outer JSON object, survives trailing text).
+      const parsed = parseAiJson(rawContent)
+      if (Object.keys(parsed).length === 0) {
+        errors.push(
+          `Attempt ${attempt + 1}: AI response could not be parsed as JSON. Raw response is available in the debug panel.`,
+        )
       }
 
       return { response: parsed, rawContent, errors }
@@ -326,154 +263,98 @@ async function callAI(
   throw new Error('AI generation failed after all retries')
 }
 
-// Modular helper: build HTML from parsed data
-function buildHtml(type: 'daily' | 'weekly', data: any, dataContext: any): string {
-  const gold = '#D4AF37'
-  const bg = '#0a0a0a'
-  const cardBg = '#111111'
-  const border = '#222222'
-  const text = '#d0d0d0'
-  const muted = '#888888'
-
-  const sectionTitle = (title: string) =>
-    `<h2 style="color:${gold};font-size:15px;font-weight:700;letter-spacing:1.5px;text-transform:uppercase;margin:0 0 12px;padding-bottom:8px;border-bottom:1px solid ${border};">${title}</h2>`
-
-  const card = (content: string) =>
-    `<div style="background:${cardBg};border:1px solid ${border};border-radius:8px;padding:20px 24px;margin-bottom:8px;">${content}</div>`
-
-  const para = (content: string) =>
-    `<p style="color:${text};font-size:13px;line-height:1.75;margin:0 0 10px;">${content}</p>`
-
+// Modular helper: render the report HTML.
+// Uses the SAME builders as the production generators, with the same field
+// mapping, fallbacks and compliance enforcement — so the preview/PDF/email is
+// exactly what a subscriber would receive.
+function renderReportHtml(type: 'daily' | 'weekly' | 'brief', parsed: Record<string, any>, dataContext: any): string {
   const publicationDate = new Date().toLocaleDateString('en-US', {
     weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
   })
 
-  if (type === 'daily') {
-    // Build daily HTML
-    const materialHighlights = reconcileMaterialHighlights(
-      Array.isArray(data.materialHighlights) ? data.materialHighlights : [],
-      dataContext.materials || [],
-    )
-    const materialsHtml = materialHighlights
-      .map((m) => `
-        <div style="padding:14px 0;border-bottom:1px solid ${border};">
-          <div style="color:${gold};font-size:13px;font-weight:700;margin-bottom:6px;">${enforceCompliance(m.name || 'N/A').cleaned}</div>
-          <div style="color:${text};font-size:12px;line-height:1.7;margin-bottom:4px;"><strong style="color:#fff;">Price:</strong> ${enforceCompliance(m.priceNote || 'N/A').cleaned}</div>
-          <div style="color:${text};font-size:12px;line-height:1.7;margin-bottom:4px;"><strong style="color:#fff;">Supply Chain:</strong> ${enforceCompliance(m.supplyChainStatus || 'N/A').cleaned}</div>
-          <div style="color:${text};font-size:12px;line-height:1.7;"><strong style="color:#fff;">Geopolitical Exposure:</strong> ${enforceCompliance(m.geopoliticalExposure || 'N/A').cleaned}</div>
-        </div>
-      `).join('')
-
-    const watchpointHtml = (data.watchpoints || [])
-      .map((w: string) => `<li style="color:${text};font-size:12px;line-height:1.7;margin-bottom:6px;">${enforceCompliance(w).cleaned}</li>`)
-      .join('')
-
-    return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>GeoMoney Daily Materials Intelligence Report</title>
-</head>
-<body style="margin:0;padding:0;background-color:${bg};color:${text};font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;">
-<div style="max-width:660px;margin:0 auto;padding:32px 20px;">
-  <div style="text-align:center;margin-bottom:32px;padding-bottom:24px;border-bottom:2px solid ${gold};">
-    <p style="color:${muted};font-size:10px;letter-spacing:3px;text-transform:uppercase;margin:0 0 8px;">Intelligence Platform</p>
-    <h1 style="color:${gold};margin:0 0 4px;font-size:26px;letter-spacing:3px;font-weight:800;">GEOMONEY</h1>
-    <h2 style="color:#ffffff;margin:0 0 12px;font-size:14px;font-weight:400;letter-spacing:2px;">DAILY MATERIALS INTELLIGENCE REPORT</h2>
-    <div style="display:inline-block;background:#1a1a1a;border:1px solid ${border};border-radius:4px;padding:6px 16px;">
-      <span style="color:${muted};font-size:11px;">Data as of: </span>
-      <span style="color:#ffffff;font-size:11px;font-weight:600;">${publicationDate}</span>
-    </div>
-  </div>
-
-  <div style="margin-bottom:28px;">
-    ${sectionTitle('Daily Thesis')}
-    ${card(`<p style="color:${text};font-size:13px;line-height:1.8;margin:0;font-style:italic;">${enforceCompliance(data.dailyThesis || 'No thesis generated').cleaned}</p>`)}
-  </div>
-
-  <div style="margin-bottom:28px;">
-    ${sectionTitle('Executive Summary')}
-    ${card(`<p style="color:${text};font-size:13px;line-height:1.8;margin:0;">${enforceCompliance(data.executiveSummary || 'No summary generated').cleaned}</p>`)}
-  </div>
-
-  <div style="margin-bottom:28px;">
-    ${sectionTitle('Material Highlights')}
-    ${card(materialsHtml || `<p style="color:${muted};font-size:12px;">No material highlights available.</p>`)}
-  </div>
-
-  <div style="margin-bottom:28px;">
-    ${sectionTitle('Supply Chain Analysis')}
-    ${card(`<p style="color:${text};font-size:12px;line-height:1.75;margin:0;">${enforceCompliance(data.supplyChainAnalysis || 'N/A').cleaned}</p>`)}
-  </div>
-
-  <div style="margin-bottom:28px;">
-    ${sectionTitle('Policy Watch')}
-    ${card(`<p style="color:${text};font-size:12px;line-height:1.75;margin:0;">${enforceCompliance(data.policyWatch || 'N/A').cleaned}</p>`)}
-  </div>
-
-  <div style="margin-bottom:28px;">
-    ${sectionTitle('Watchpoints')}
-    ${card(`<ul style="margin:0;padding-left:20px;">${watchpointHtml || '<li style="color:' + muted + ';">No watchpoints available</li>'}</ul>`)}
-  </div>
-
-  <div style="padding-top:20px;border-top:1px solid ${border};text-align:center;">
-    <p style="color:${gold};font-size:13px;font-weight:700;letter-spacing:2px;margin:0 0 6px;">GEOMONEY</p>
-    <p style="color:${muted};font-size:10px;margin:0;line-height:1.6;">
-      &copy; ${new Date().getFullYear()} GeoMoney Intelligence Platform. All rights reserved.
-    </p>
-  </div>
-</div>
-</body>
-</html>`
+  const s = (key: string, fallback = '') => {
+    const val = typeof parsed[key] === 'string' ? parsed[key] : fallback
+    return enforceCompliance(val).cleaned
   }
 
-  // Weekly HTML (simplified version - full version would be as comprehensive as original)
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>GeoMoney Weekly Intelligence Report</title>
-</head>
-<body style="margin:0;padding:0;background-color:${bg};color:${text};font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;">
-<div style="max-width:660px;margin:0 auto;padding:32px 20px;">
-  <div style="text-align:center;margin-bottom:32px;padding-bottom:24px;border-bottom:2px solid ${gold};">
-    <p style="color:${muted};font-size:10px;letter-spacing:3px;text-transform:uppercase;margin:0 0 8px;">Intelligence Platform</p>
-    <h1 style="color:${gold};margin:0 0 4px;font-size:26px;letter-spacing:3px;font-weight:800;">GEOMONEY</h1>
-    <h2 style="color:#ffffff;margin:0 0 12px;font-size:14px;font-weight:400;letter-spacing:2px;">WEEKLY INTELLIGENCE REPORT</h2>
-    <div style="display:inline-block;background:#1a1a1a;border:1px solid ${border};border-radius:4px;padding:6px 16px;">
-      <span style="color:${muted};font-size:11px;">Data as of: </span>
-      <span style="color:#ffffff;font-size:11px;font-weight:600;">${publicationDate}</span>
-    </div>
-  </div>
+  if (type === 'brief') {
+    const developments = Array.isArray(parsed.developments)
+      ? parsed.developments
+          .filter((item: any) => item && typeof item === 'object')
+          .slice(0, 3)
+          .map((item: any) => ({
+            title: enforceCompliance(typeof item.title === 'string' ? item.title : 'Development').cleaned,
+            body: enforceCompliance(typeof item.body === 'string' ? item.body : '').cleaned,
+          }))
+      : []
+    const watchNext: string[] = Array.isArray(parsed.watchNext)
+      ? parsed.watchNext.map((w: string) => enforceCompliance(w).cleaned)
+      : []
+    const marketSnapshot = selectMarketSnapshotTickers(dataContext.tickers || [])
 
-  <div style="margin-bottom:28px;">
-    ${sectionTitle('Weekly Thesis')}
-    ${card(`<p style="color:${text};font-size:13px;line-height:1.8;margin:0;font-style:italic;">${enforceCompliance(data.weeklyThesis || 'No thesis generated').cleaned}</p>`)}
-  </div>
+    return buildBriefHtml({
+      publicationDate,
+      briefThesis: s('briefThesis'),
+      developments,
+      marketSnapshot: marketSnapshot.map((t) => ({ label: `${t.label} (${t.symbol})`, level: formatTickerLevel(t) })),
+      marketReadout: s('marketReadout'),
+      watchNext,
+    })
+  }
 
-  <div style="margin-bottom:28px;">
-    ${sectionTitle('Executive Summary')}
-    ${card(`
-      ${para(enforceCompliance(data.executiveSummaryPara1 || '').cleaned)}
-      ${para(enforceCompliance(data.executiveSummaryPara2 || '').cleaned)}
-      ${para(enforceCompliance(data.executiveSummaryPara3 || '').cleaned)}
-      <div style="background:#1a1a1a;border-left:3px solid ${gold};padding:10px 14px;border-radius:0 4px 4px 0;">
-        <p style="color:#ffffff;font-size:12px;font-weight:600;line-height:1.7;margin:0;">${enforceCompliance(data.executiveSummaryConclusion || '').cleaned}</p>
-      </div>
-    `)}
-  </div>
+  if (type === 'daily') {
+    const materialHighlights = reconcileMaterialHighlights(
+      Array.isArray(parsed.materialHighlights) ? parsed.materialHighlights : [],
+      dataContext.materials || [],
+    )
+    const watchpoints: string[] = Array.isArray(parsed.watchpoints)
+      ? parsed.watchpoints.map((w: string) => enforceCompliance(w).cleaned)
+      : []
 
-  <div style="padding-top:20px;border-top:1px solid ${border};text-align:center;">
-    <p style="color:${gold};font-size:13px;font-weight:700;letter-spacing:2px;margin:0 0 6px;">GEOMONEY</p>
-    <p style="color:${muted};font-size:10px;margin:0;line-height:1.6;">
-      &copy; ${new Date().getFullYear()} GeoMoney Intelligence Platform. All rights reserved.
-    </p>
-  </div>
-</div>
-</body>
-</html>`
+    return buildDailyReportHtml({
+      publicationDate,
+      dailyThesis: s('dailyThesis'),
+      executiveSummary: s('executiveSummary'),
+      materialHighlights,
+      supplyChainAnalysis: s('supplyChainAnalysis'),
+      policyWatch: s('policyWatch'),
+      geopoliticalTransmission: s('geopoliticalTransmission'),
+      scenarioDaily: s('scenarioDaily'),
+      watchpoints,
+    })
+  }
+
+  const marketSnapshot = selectMarketSnapshotTickers(dataContext.tickers || [])
+  const watchpoints: string[] = Array.isArray(parsed.watchpoints)
+    ? parsed.watchpoints.map((w: string) => enforceCompliance(w).cleaned)
+    : []
+
+  return buildWeeklyReportHtml({
+    publicationDate,
+    weeklyThesis: s('weeklyThesis'),
+    executiveSummaryPara1: s('executiveSummaryPara1'),
+    executiveSummaryPara2: s('executiveSummaryPara2'),
+    executiveSummaryPara3: s('executiveSummaryPara3'),
+    executiveSummaryConclusion: s('executiveSummaryConclusion'),
+    snapshotEnergy: s('snapshotEnergy'),
+    snapshotMaterials: s('snapshotMaterials'),
+    snapshotCurrency: s('snapshotCurrency'),
+    marketSnapshot: marketSnapshot.map((t) => ({ label: `${t.label} (${t.symbol})`, level: formatTickerLevel(t) })),
+    marketSnapshotReadthrough: s('marketSnapshotReadthrough'),
+    keyDevelopment1Title: s('keyDevelopment1Title', 'Primary Geopolitical Driver'),
+    keyDevelopment1Body: s('keyDevelopment1Body'),
+    keyDevelopment2Title: s('keyDevelopment2Title', 'Secondary Actor Dynamics'),
+    keyDevelopment2Body: s('keyDevelopment2Body'),
+    keyDevelopment3Title: s('keyDevelopment3Title', 'Regional Alignment Shift'),
+    keyDevelopment3Body: s('keyDevelopment3Body'),
+    keyDevelopment4Title: s('keyDevelopment4Title', 'Cross-Cutting Risk Multiplier'),
+    keyDevelopment4Body: s('keyDevelopment4Body'),
+    scenarioBaseline: s('scenarioBaseline'),
+    scenarioEscalation: s('scenarioEscalation'),
+    scenarioDeescalation: s('scenarioDeescalation'),
+    scenarioCriticalMaterials: s('scenarioCriticalMaterials'),
+    watchpoints,
+  })
 }
 
 export async function POST(req: Request) {
@@ -498,37 +379,61 @@ export async function POST(req: Request) {
     const aiResult = await callAI(
       prompt,
       ragSettings.temperature ?? 0.4,
-      ragSettings.maxTokens ?? 3500
+      ragSettings.maxTokens ?? 4800
     )
 
-    // Step 4: Build HTML
-    const htmlContent = buildHtml(type, aiResult.response, dataContext)
+    const buildDebugPayload = () => ({
+      dataContext: {
+        articlesCount: dataContext.articles?.length || 0,
+        materialsCount: dataContext.materials?.length || 0,
+        tickersCount: dataContext.tickers?.length || 0,
+        refreshedAt: dataContext.refreshedAt,
+        sync: dataContext.sync,
+        userPreferences: dataContext.userPreferences,
+      },
+      prompt,
+      rawResponse: aiResult.rawContent,
+      parsedData: aiResult.response,
+      errors: [...dataContext.errors, ...aiResult.errors],
+      generationTime: Date.now() - startTime,
+    })
 
-    const generationTime = Date.now() - startTime
+    // Step 4: Validate the AI output before rendering. A report with empty
+    // sections must never look "ready to send" — surface the failure with the
+    // full debug payload instead.
+    try {
+      assertReportContentUsable(type, aiResult.response)
+    } catch (validationError: any) {
+      return NextResponse.json(
+        {
+          error: validationError.message,
+          debug: buildDebugPayload(),
+        },
+        { status: 422 },
+      )
+    }
 
-    // Prepare response
+    // Step 5: Render HTML with the production template
+    const htmlContent = renderReportHtml(type, aiResult.response, dataContext)
+
+    const publicationDate = new Date().toLocaleDateString('en-US', {
+      weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
+    })
+
+    // Production-identical subjects, so a test send matches the real thing.
     const response: any = {
-      subject: `GeoMoney ${type === 'daily' ? 'Daily Materials' : 'Weekly Intelligence'} Report — ${new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}`,
+      subject: type === 'daily'
+        ? `GeoMoney Critical Materials Intelligence Report — ${publicationDate}`
+        : type === 'brief'
+          ? `The GeoMoney Brief — ${publicationDate}`
+          : `GeoMoney Weekly Intelligence Report — ${publicationDate}`,
       htmlContent,
+      reportType: type,
     }
 
     // Include debug info if requested
     if (debug) {
-      response.debug = {
-        dataContext: {
-          articlesCount: dataContext.articles?.length || 0,
-          materialsCount: dataContext.materials?.length || 0,
-          tickersCount: dataContext.tickers?.length || 0,
-          refreshedAt: dataContext.refreshedAt,
-          sync: dataContext.sync,
-          userPreferences: dataContext.userPreferences,
-        },
-        prompt,
-        rawResponse: aiResult.rawContent,
-        parsedData: aiResult.response,
-        errors: [...dataContext.errors, ...aiResult.errors],
-        generationTime,
-      }
+      response.debug = buildDebugPayload()
     }
 
     return NextResponse.json(response)

@@ -36,7 +36,26 @@ async function fetchOpenRouterWithRetry(
       body: JSON.stringify(body),
     })
 
-    if (res.ok) return res.json()
+    if (res.ok) {
+      const data = await res.json()
+      const content: string = data?.choices?.[0]?.message?.content || ''
+      if (content.trim()) return data
+
+      // Free/reasoning-routed models occasionally burn the whole completion
+      // budget on reasoning tokens and return EMPTY content with a 200. That
+      // used to render a blank report — retry instead.
+      console.warn(
+        `[OpenRouter] empty content on attempt ${attempt + 1}/${maxRetries + 1} (model: ${body?.model})`,
+      )
+      if (attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)))
+        continue
+      }
+      throw new Error(
+        `AI returned empty content after ${maxRetries + 1} attempts (model: ${body?.model}). ` +
+        'Pin a reliable model in Admin → Settings.',
+      )
+    }
 
     const errText = await res.text()
 
@@ -53,6 +72,250 @@ async function fetchOpenRouterWithRetry(
   }
 
   throw new Error('AI generation failed after retries')
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Shared editorial standard & tolerant JSON parsing
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Injected into every report prompt. Keeps the generated content at the
+ * institutional grade the platform is sold on: signal over summary, every
+ * claim anchored to live data, no generic filler.
+ */
+export const EDITORIAL_STANDARD = `EDITORIAL STANDARD (institutional grade — enforced):
+- Audience: fund analysts, mining and energy executives, policy desks. They already know the headlines — deliver signal, not summary.
+- Anchor every sentence to a specific from LIVE DATA: a named actor, an exact price or percentage, a policy, a location, a date. If a sentence would still read true on any other day, it is filler — cut it.
+- Lead with the fact, not the frame. Write "China's quota for six rare earths fell 12%" — not "There are ongoing concerns about supply".
+- Quantify transmission: name the channel, the assets it touches, the direction, and the event or level that would confirm it.
+- If a sentence uses "could", "may" or "might", state what would confirm or negate it. Never leave an unsupported hedge.
+- Banned as generic — do not use: "ongoing tensions", "remains to be seen", "continues to evolve", "shifting landscape", "marked by", "complex interplay", "it is important to note", "plays a crucial role", "significant implications", "underscores the importance", "highlights the complexities", "in today's world", "markets are reacting", "multipolar world".
+- No hedging chains, no restating the task, no meta commentary.
+
+STYLE EXAMPLE (match this register):
+- WEAK — generic, do not write like this: "The geopolitical landscape is shifting and this could significantly impact markets, highlighting the complexities of a multipolar world."
+- STRONG — write like this: "US tariff escalation against India is the live channel this week: New Delhi's export exposure is re-pricing while neodymium oxide holds at $56.80/kg and REMX trades +1.2%."
+- The strong version names the actor, the mechanism, the numbers and the direction — every clause carries information.
+
+FINAL SELF-CHECK before responding: re-read each sentence. If it contains none of {a number, a named actor, a date, a policy}, rewrite it or delete it. Then verify the JSON is complete and self-contained.
+- OUTPUT DISCIPLINE: respond with the JSON object ONLY — no markdown fences, no commentary and no disclaimers before or after the JSON. The email template appends its own disclaimers, and extra text breaks downstream parsing.`
+
+/**
+ * Parse the AI's JSON payload tolerantly. Models occasionally wrap the object
+ * in markdown fences or append trailing text (e.g. a disclaimer sentence after
+ * the closing brace); both previously sent reports down the raw-text fallback
+ * path. Extract the outer { ... } object before giving up.
+ */
+export function parseAiJson(raw: string): Record<string, any> {
+  const cleaned = raw.replace(/^```json?\s*/i, '').replace(/\s*```$/i, '').trim()
+  const candidates = [cleaned]
+  const start = cleaned.indexOf('{')
+  const end = cleaned.lastIndexOf('}')
+  if (start >= 0 && end > start) candidates.push(cleaned.slice(start, end + 1))
+  for (const candidate of candidates) {
+    try {
+      const value = JSON.parse(candidate)
+      if (value && typeof value === 'object' && !Array.isArray(value)) return value
+    } catch {
+      // try the next candidate
+    }
+  }
+  return {}
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Shared prompt builders, formatting helpers & output validation
+// Used by BOTH the production generators and the admin Test & Debug flow so a
+// test preview is byte-for-byte the same pipeline as what subscribers receive.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface ReportPromptContext {
+  publicationDate: string
+  articlesCtx: string
+  materialsCtx: string
+  tickersCtx: string
+  /** Optional per-user profile block (admin Test & Debug personalisation). */
+  userCtx?: string
+}
+
+export function formatTickerLevel(t: NewsletterTicker): string {
+  const chg = t.change != null ? ` (${t.change >= 0 ? '+' : ''}${t.change.toFixed(2)})` : ''
+  const pct = t.changePercent != null ? ` / ${t.changePercent >= 0 ? '+' : ''}${t.changePercent.toFixed(2)}%` : ''
+  return `$${t.price.toFixed(2)}${chg}${pct}`
+}
+
+export function buildWeeklyReportPrompt(p: ReportPromptContext): string {
+  const userBlock = p.userCtx?.trim() ? `${p.userCtx.trim()}\n` : ''
+  return `You are a senior geopolitical and financial intelligence analyst for GeoMoney, a premium geopolitical intelligence platform. Today is ${p.publicationDate}.
+
+${COMPLIANCE_PROMPT}
+
+${EDITORIAL_STANDARD}
+
+Your task: write the dynamic text sections of the GeoMoney Weekly Intelligence Report in structured JSON. Each field must be concise, analytical, data-grounded, and professional — not generic filler. Draw directly from the live data below.
+
+${userBlock}LIVE DATA
+=========
+LATEST ARTICLES (geopolitical events, market developments):
+${p.articlesCtx}
+
+CRITICAL MATERIALS (rare earths, strategic minerals):
+${p.materialsCtx}
+
+MARKET TICKERS:
+${p.tickersCtx}
+
+OUTPUT FORMAT — respond ONLY with valid JSON, no markdown fences, no extra keys:
+{
+  "weeklyThesis": "2-3 sentence paragraph. Identify the primary geopolitical transmission channel active this week WITH the specific evidence for it, which secondary channels are building pressure, and the level or event that would confirm the next leg.",
+  "executiveSummaryPara1": "Paragraph describing the week's dominant operating environment and the 3 reinforcing dynamics.",
+  "executiveSummaryPara2": "Paragraph focused on the primary geopolitical theater and how energy-linked assets are behaving.",
+  "executiveSummaryPara3": "Paragraph on critical materials opacity and any secondary geopolitical layer forming outside the primary theater.",
+  "executiveSummaryConclusion": "One sentence central analytical conclusion for the week.",
+  "snapshotEnergy": "2-3 sentences. How are energy-linked assets behaving? What does price action tell us about embedded disruption risk vs. resolved market view?",
+  "snapshotMaterials": "2-3 sentences. State of rare earth and strategic material pricing — transparency issues, processing concentration, policy sensitivity.",
+  "snapshotCurrency": "2-3 sentences. What does currency and capital flow behavior indicate? Selective defensive preference or broad-based risk aversion?",
+  "marketSnapshotReadthrough": "2-3 sentences. Based on relative moves this week, which stress channel is leading, which is lagging, and what does currency behavior indicate?",
+  "keyDevelopment1Title": "Short title for development 1",
+  "keyDevelopment1Body": "2-3 sentences expanding on the primary geopolitical driver and its market transmission mechanism.",
+  "keyDevelopment2Title": "Short title for development 2",
+  "keyDevelopment2Body": "2-3 sentences on a secondary geopolitical actor benefiting from or shaping the current environment.",
+  "keyDevelopment3Title": "Short title for development 3",
+  "keyDevelopment3Body": "2-3 sentences on a regional tension or alignment shift that merits strategic attention.",
+  "keyDevelopment4Title": "Short title for development 4",
+  "keyDevelopment4Body": "2-3 sentences on a cross-cutting risk multiplier (cyber, logistics, sanctions, etc.).",
+  "scenarioBaseline": "3 sentences. What is the most likely path — localized persistence without decisive change?",
+  "scenarioEscalation": "3 sentences. What triggers escalation and what does it look like across energy, materials, and capital flows?",
+  "scenarioDeescalation": "3 sentences. What does a moderation path look like and what structural limits remain on normalization?",
+  "scenarioCriticalMaterials": "3 sentences. Independent of military escalation, what policy or supply-chain triggers could reprice strategic materials rapidly?",
+  "watchpoints": ["watchpoint 1", "watchpoint 2", "watchpoint 3", "watchpoint 4", "watchpoint 5", "watchpoint 6", "watchpoint 7"]
+}`
+}
+
+export function buildDailyReportPrompt(p: ReportPromptContext): string {
+  const userBlock = p.userCtx?.trim() ? `${p.userCtx.trim()}\n` : ''
+  return `You are a senior critical materials and geopolitical intelligence analyst for GeoMoney. Today is ${p.publicationDate}.
+
+${COMPLIANCE_PROMPT}
+
+${EDITORIAL_STANDARD}
+
+Your task: write the GeoMoney Daily Materials Intelligence Report in structured JSON. This report focuses on CRITICAL MATERIALS (rare earths, strategic minerals) and how geopolitical events affect their supply chains, pricing, and strategic importance.
+
+${userBlock}LIVE DATA
+=========
+CRITICAL MATERIALS (rare earths, strategic minerals — the PRIMARY focus):
+${p.materialsCtx}
+
+LATEST ARTICLES (for geopolitical context):
+${p.articlesCtx}
+
+MARKET TICKERS (for broader context):
+${p.tickersCtx}
+
+OUTPUT FORMAT — respond ONLY with valid JSON, no markdown fences, no extra keys:
+{
+  "dailyThesis": "2-3 sentence paragraph. What is the primary system dynamic affecting critical materials today, and which specific materials does it touch? Name the supply chain, policy, or geopolitical channel that is most active and the data point that shows it.",
+  "executiveSummary": "3-4 sentence paragraph. Overview of today's critical materials environment: price behavior, supply chain signals, policy developments, and geopolitical transmission effects.",
+  "materialHighlights": [
+    {
+      "name": "Material Name (Symbol) — select 4-6 of the most significant materials from the supplied list, citing their supplied price and benchmark change",
+      "supplyChainStatus": "1-2 sentences on supply chain conditions, concentration risk, processing bottlenecks",
+      "geopoliticalExposure": "1-2 sentences on how current geopolitical dynamics affect this material"
+    }
+  ],
+  "supplyChainAnalysis": "2-3 sentences. What is the current state of global rare earth and strategic material supply chains? Processing concentration, export controls, stockpiling activity.",
+  "policyWatch": "2-3 sentences. Any relevant policy developments: export controls, quota changes, trade restrictions, strategic stockpiling announcements, or regulatory shifts.",
+  "geopoliticalTransmission": "2-3 sentences. How are current geopolitical events (from articles) transmitting into critical materials markets? Which transmission channel is most active?",
+  "scenarioDaily": "2-3 sentences. Under current conditions, what is the most likely near-term path for critical materials? What would change this trajectory?",
+  "watchpoints": ["watchpoint 1", "watchpoint 2", "watchpoint 3", "watchpoint 4", "watchpoint 5"]
+}`
+}
+
+export function buildBriefReportPrompt(p: ReportPromptContext): string {
+  const userBlock = p.userCtx?.trim() ? `${p.userCtx.trim()}\n` : ''
+  return `You are a senior geopolitical and financial intelligence analyst for GeoMoney. Today is ${p.publicationDate}.
+
+${COMPLIANCE_PROMPT}
+
+${EDITORIAL_STANDARD}
+
+Your task: write THE GEOMONEY BRIEF — the short, sharp briefing published three times a week. It is NOT the full Weekly Intelligence Report and NOT the Critical Materials Intelligence Report: it is a fast situational read of what matters right now. Each field must be concise, analytical and data-grounded. Draw directly from the live data below.
+
+${userBlock}LIVE DATA
+=========
+LATEST ARTICLES (geopolitical events, market developments):
+${p.articlesCtx}
+
+CRITICAL MATERIALS (rare earths, strategic minerals):
+${p.materialsCtx}
+
+MARKET TICKERS:
+${p.tickersCtx}
+
+OUTPUT FORMAT — respond ONLY with valid JSON, no markdown fences, no extra keys:
+{
+  "briefThesis": "2 sentences. The dominant dynamic right now, the specific data point that shows it, and what it means for markets and strategic systems.",
+  "developments": [
+    { "title": "Short title", "body": "1-2 sentences: what happened and its system/market implication." },
+    { "title": "Short title", "body": "1-2 sentences." },
+    { "title": "Short title", "body": "1-2 sentences." }
+  ],
+  "marketReadout": "2 sentences. What do current moves in energy, materials and currencies signal?",
+  "watchNext": ["watch item 1", "watch item 2", "watch item 3"]
+}`
+}
+
+/**
+ * A report is only allowed to render/send when the AI supplied real content for
+ * every section. Rendering a report whose sections are empty (e.g. because the
+ * model returned unparseable JSON) would email subscribers blank/dummy data —
+ * fail loudly with an actionable message instead.
+ */
+export function assertReportContentUsable(type: 'weekly' | 'daily' | 'brief', d: Record<string, any>): void {
+  const requiredStrings: Record<string, string[]> = {
+    weekly: [
+      'weeklyThesis',
+      'executiveSummaryPara1', 'executiveSummaryPara2', 'executiveSummaryPara3', 'executiveSummaryConclusion',
+      'snapshotEnergy', 'snapshotMaterials', 'snapshotCurrency', 'marketSnapshotReadthrough',
+      'keyDevelopment1Body', 'keyDevelopment2Body', 'keyDevelopment3Body', 'keyDevelopment4Body',
+      'scenarioBaseline', 'scenarioEscalation', 'scenarioDeescalation', 'scenarioCriticalMaterials',
+    ],
+    daily: [
+      'dailyThesis', 'executiveSummary', 'supplyChainAnalysis', 'policyWatch',
+      'geopoliticalTransmission', 'scenarioDaily',
+    ],
+    brief: ['briefThesis', 'marketReadout'],
+  }
+
+  const requiredLists: Record<string, string[]> = {
+    weekly: ['watchpoints'],
+    daily: ['watchpoints'],
+    brief: ['developments'],
+  }
+
+  const missing = requiredStrings[type].filter(
+    (key) => typeof d[key] !== 'string' || !(d[key] as string).trim(),
+  )
+
+  for (const key of requiredLists[type]) {
+    const list = d[key]
+    const usable = Array.isArray(list) && list.some((item) => {
+      if (typeof item === 'string') return item.trim().length > 0
+      if (item && typeof item === 'object') {
+        return Object.values(item).some((v) => typeof v === 'string' && v.trim().length > 0)
+      }
+      return false
+    })
+    if (!usable) missing.push(key)
+  }
+
+  if (missing.length > 0) {
+    throw new Error(
+      `AI response is missing required report sections (${missing.join(', ')}) — the report was NOT sent. ` +
+      'Retry the generation, or pin a more reliable model in Admin → Settings.',
+    )
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -76,71 +339,17 @@ export async function generateWeeklyReport(): Promise<{ subject: string; htmlCon
   const tickersCtx = formatTickersForPrompt(tickers)
   const marketSnapshot = selectMarketSnapshotTickers(tickers)
 
-  const fmtTicker = (t: NewsletterTicker) => {
-    const chg = t.change != null ? ` (${t.change >= 0 ? '+' : ''}${t.change.toFixed(2)})` : ''
-    const pct = t.changePercent != null ? ` / ${t.changePercent >= 0 ? '+' : ''}${t.changePercent.toFixed(2)}%` : ''
-    return `$${t.price.toFixed(2)}${chg}${pct}`
-  }
-
-  const prompt = `You are a senior geopolitical and financial intelligence analyst for GeoMoney, a premium geopolitical intelligence platform. Today is ${publicationDate}.
-
-${COMPLIANCE_PROMPT}
-
-Your task: write the dynamic text sections of the GeoMoney Weekly Intelligence Report in structured JSON. Each field must be concise, analytical, data-grounded, and professional — not generic filler. Draw directly from the live data below.
-
-LIVE DATA
-=========
-LATEST ARTICLES (geopolitical events, market developments):
-${articlesCtx}
-
-CRITICAL MATERIALS (rare earths, strategic minerals):
-${materialsCtx}
-
-MARKET TICKERS:
-${tickersCtx}
-
-OUTPUT FORMAT — respond ONLY with valid JSON, no markdown fences, no extra keys:
-{
-  "weeklyThesis": "2-3 sentence paragraph. Identify the primary geopolitical transmission channel active this week, which secondary channels are building pressure, and the central analytical question for the next reporting window.",
-  "executiveSummaryPara1": "Paragraph describing the week's dominant operating environment and the 3 reinforcing dynamics.",
-  "executiveSummaryPara2": "Paragraph focused on the primary geopolitical theater and how energy-linked assets are behaving.",
-  "executiveSummaryPara3": "Paragraph on critical materials opacity and any secondary geopolitical layer forming outside the primary theater.",
-  "executiveSummaryConclusion": "One sentence central analytical conclusion for the week.",
-  "snapshotEnergy": "2-3 sentences. How are energy-linked assets behaving? What does price action tell us about embedded disruption risk vs. resolved market view?",
-  "snapshotMaterials": "2-3 sentences. State of rare earth and strategic material pricing — transparency issues, processing concentration, policy sensitivity.",
-  "snapshotCurrency": "2-3 sentences. What does currency and capital flow behavior indicate? Selective defensive preference or broad-based risk aversion?",
-  "marketSnapshotReadthrough": "2-3 sentences. Based on relative moves this week, which stress channel is leading, which is lagging, and what does currency behavior indicate?",
-  "keyDevelopment1Title": "Short title for development 1",
-  "keyDevelopment1Body": "2-3 sentences expanding on the primary geopolitical driver and its market transmission mechanism.",
-  "keyDevelopment2Title": "Short title for development 2",
-  "keyDevelopment2Body": "2-3 sentences on a secondary geopolitical actor benefiting from or shaping the current environment.",
-  "keyDevelopment3Title": "Short title for development 3",
-  "keyDevelopment3Body": "2-3 sentences on a regional tension or alignment shift that merits strategic attention.",
-  "keyDevelopment4Title": "Short title for development 4",
-  "keyDevelopment4Body": "2-3 sentences on a cross-cutting risk multiplier (cyber, logistics, sanctions, etc.).",
-  "scenarioBaseline": "3 sentences. What is the most likely path — localized persistence without decisive change?",
-  "scenarioEscalation": "3 sentences. What triggers escalation and what does it look like across energy, materials, and capital flows?",
-  "scenarioDeescalation": "3 sentences. What does a moderation path look like and what structural limits remain on normalization?",
-  "scenarioCriticalMaterials": "3 sentences. Independent of military escalation, what policy or supply-chain triggers could reprice strategic materials rapidly?",
-  "watchpoints": ["watchpoint 1", "watchpoint 2", "watchpoint 3", "watchpoint 4", "watchpoint 5", "watchpoint 6", "watchpoint 7"]
-}`
+  const prompt = buildWeeklyReportPrompt({ publicationDate, articlesCtx, materialsCtx, tickersCtx })
 
   const aiData = await fetchOpenRouterWithRetry({
     model: aiModel,
     messages: [{ role: 'user', content: prompt }],
-    max_tokens: 3500,
+    max_tokens: 5600,
     temperature: 0.4,
   }, apiKey)
-  let raw = aiData.choices?.[0]?.message?.content || '{}'
-  raw = raw.replace(/^```json?\s*/i, '').replace(/\s*```$/i, '').trim()
-
-  let d: Record<string, any> = {}
-  try {
-    d = JSON.parse(raw)
-  } catch {
-    console.error('Failed to parse AI JSON, using fallback text:', raw.slice(0, 200))
-    d = { weeklyThesis: raw.slice(0, 500) }
-  }
+  const raw = aiData.choices?.[0]?.message?.content || '{}'
+  const d = parseAiJson(raw)
+  assertReportContentUsable('weekly', d)
 
   // Helper for safe string access with compliance enforcement
   const s = (key: string, fallback = '') => {
@@ -153,7 +362,7 @@ OUTPUT FORMAT — respond ONLY with valid JSON, no markdown fences, no extra key
 
   const subject = `GeoMoney Weekly Intelligence Report — ${publicationDate}`
 
-  const htmlContent = buildIntelligenceReportHtml({
+  const htmlContent = buildWeeklyReportHtml({
     publicationDate,
     weeklyThesis: s('weeklyThesis'),
     executiveSummaryPara1: s('executiveSummaryPara1'),
@@ -163,7 +372,7 @@ OUTPUT FORMAT — respond ONLY with valid JSON, no markdown fences, no extra key
     snapshotEnergy: s('snapshotEnergy'),
     snapshotMaterials: s('snapshotMaterials'),
     snapshotCurrency: s('snapshotCurrency'),
-    marketSnapshot: marketSnapshot.map(t => ({ label: `${t.label} (${t.symbol})`, level: fmtTicker(t) })),
+    marketSnapshot: marketSnapshot.map(t => ({ label: `${t.label} (${t.symbol})`, level: formatTickerLevel(t) })),
     marketSnapshotReadthrough: s('marketSnapshotReadthrough'),
     keyDevelopment1Title: s('keyDevelopment1Title', 'Primary Geopolitical Driver'),
     keyDevelopment1Body: s('keyDevelopment1Body'),
@@ -183,7 +392,7 @@ OUTPUT FORMAT — respond ONLY with valid JSON, no markdown fences, no extra key
   return { subject, htmlContent }
 }
 
-function buildIntelligenceReportHtml(p: {
+export function buildWeeklyReportHtml(p: {
   publicationDate: string
   weeklyThesis: string
   executiveSummaryPara1: string
@@ -458,58 +667,18 @@ export async function generateDailyReport(): Promise<{ subject: string; htmlCont
   const articlesCtx = formatArticlesForPrompt(articles)
   const tickersCtx = formatTickersForPrompt(tickers)
 
-  const prompt = `You are a senior critical materials and geopolitical intelligence analyst for GeoMoney. Today is ${publicationDate}.
-
-${COMPLIANCE_PROMPT}
-
-Your task: write the GeoMoney Daily Materials Intelligence Report in structured JSON. This report focuses on CRITICAL MATERIALS (rare earths, strategic minerals) and how geopolitical events affect their supply chains, pricing, and strategic importance.
-
-LIVE DATA
-=========
-CRITICAL MATERIALS (rare earths, strategic minerals — the PRIMARY focus):
-${materialsCtx}
-
-LATEST ARTICLES (for geopolitical context):
-${articlesCtx}
-
-MARKET TICKERS (for broader context):
-${tickersCtx}
-
-OUTPUT FORMAT — respond ONLY with valid JSON, no markdown fences, no extra keys:
-{
-  "dailyThesis": "2-3 sentence paragraph. What is the primary system dynamic affecting critical materials today? What supply chain, policy, or geopolitical channel is most active?",
-  "executiveSummary": "3-4 sentence paragraph. Overview of today's critical materials environment: price behavior, supply chain signals, policy developments, and geopolitical transmission effects.",
-  "materialHighlights": [
-    {
-      "name": "Material Name (Symbol) — select only from the supplied materials",
-      "supplyChainStatus": "1-2 sentences on supply chain conditions, concentration risk, processing bottlenecks",
-      "geopoliticalExposure": "1-2 sentences on how current geopolitical dynamics affect this material"
-    }
-  ],
-  "supplyChainAnalysis": "2-3 sentences. What is the current state of global rare earth and strategic material supply chains? Processing concentration, export controls, stockpiling activity.",
-  "policyWatch": "2-3 sentences. Any relevant policy developments: export controls, quota changes, trade restrictions, strategic stockpiling announcements, or regulatory shifts.",
-  "geopoliticalTransmission": "2-3 sentences. How are current geopolitical events (from articles) transmitting into critical materials markets? Which transmission channel is most active?",
-  "scenarioDaily": "2-3 sentences. Under current conditions, what is the most likely near-term path for critical materials? What would change this trajectory?",
-  "watchpoints": ["watchpoint 1", "watchpoint 2", "watchpoint 3", "watchpoint 4", "watchpoint 5"]
-}`
+  const prompt = buildDailyReportPrompt({ publicationDate, articlesCtx, materialsCtx, tickersCtx })
 
   const aiData = await fetchOpenRouterWithRetry({
     model: aiModel,
     messages: [{ role: 'user', content: prompt }],
-    max_tokens: 3000,
+    max_tokens: 4800,
     temperature: 0.4,
   }, apiKey)
 
-  let raw = aiData.choices?.[0]?.message?.content || '{}'
-  raw = raw.replace(/^```json?\s*/i, '').replace(/\s*```$/i, '').trim()
-
-  let d: Record<string, any> = {}
-  try {
-    d = JSON.parse(raw)
-  } catch {
-    console.error('Failed to parse daily report AI JSON:', raw.slice(0, 200))
-    d = { dailyThesis: raw.slice(0, 500) }
-  }
+  const raw = aiData.choices?.[0]?.message?.content || '{}'
+  const d = parseAiJson(raw)
+  assertReportContentUsable('daily', d)
 
   const s = (key: string, fallback = '') => {
     const val = typeof d[key] === 'string' ? d[key] : fallback
@@ -539,7 +708,7 @@ OUTPUT FORMAT — respond ONLY with valid JSON, no markdown fences, no extra key
   return { subject, htmlContent }
 }
 
-function buildDailyReportHtml(p: {
+export function buildDailyReportHtml(p: {
   publicationDate: string
   dailyThesis: string
   executiveSummary: string
@@ -700,58 +869,18 @@ export async function generateBriefReport(): Promise<{ subject: string; htmlCont
   const tickersCtx = formatTickersForPrompt(tickers)
   const marketSnapshot = selectMarketSnapshotTickers(tickers)
 
-  const fmtTicker = (t: NewsletterTicker) => {
-    const chg = t.change != null ? ` (${t.change >= 0 ? '+' : ''}${t.change.toFixed(2)})` : ''
-    const pct = t.changePercent != null ? ` / ${t.changePercent >= 0 ? '+' : ''}${t.changePercent.toFixed(2)}%` : ''
-    return `$${t.price.toFixed(2)}${chg}${pct}`
-  }
-
-  const prompt = `You are a senior geopolitical and financial intelligence analyst for GeoMoney. Today is ${publicationDate}.
-
-${COMPLIANCE_PROMPT}
-
-Your task: write THE GEOMONEY BRIEF — the short, sharp briefing published three times a week. It is NOT the full Weekly Intelligence Report and NOT the Critical Materials Intelligence Report: it is a fast situational read of what matters right now. Each field must be concise, analytical and data-grounded. Draw directly from the live data below.
-
-LIVE DATA
-=========
-LATEST ARTICLES (geopolitical events, market developments):
-${articlesCtx}
-
-CRITICAL MATERIALS (rare earths, strategic minerals):
-${materialsCtx}
-
-MARKET TICKERS:
-${tickersCtx}
-
-OUTPUT FORMAT — respond ONLY with valid JSON, no markdown fences, no extra keys:
-{
-  "briefThesis": "2 sentences. The dominant dynamic right now and what it means for markets and strategic systems.",
-  "developments": [
-    { "title": "Short title", "body": "1-2 sentences: what happened and its system/market implication." },
-    { "title": "Short title", "body": "1-2 sentences." },
-    { "title": "Short title", "body": "1-2 sentences." }
-  ],
-  "marketReadout": "2 sentences. What do current moves in energy, materials and currencies signal?",
-  "watchNext": ["watch item 1", "watch item 2", "watch item 3"]
-}`
+  const prompt = buildBriefReportPrompt({ publicationDate, articlesCtx, materialsCtx, tickersCtx })
 
   const aiData = await fetchOpenRouterWithRetry({
     model: aiModel,
     messages: [{ role: 'user', content: prompt }],
-    max_tokens: 1500,
+    max_tokens: 2400,
     temperature: 0.45,
   }, apiKey)
 
-  let raw = aiData.choices?.[0]?.message?.content || '{}'
-  raw = raw.replace(/^```json?\s*/i, '').replace(/\s*```$/i, '').trim()
-
-  let d: Record<string, any> = {}
-  try {
-    d = JSON.parse(raw)
-  } catch {
-    console.error('Failed to parse brief AI JSON:', raw.slice(0, 200))
-    d = { briefThesis: raw.slice(0, 500) }
-  }
+  const raw = aiData.choices?.[0]?.message?.content || '{}'
+  const d = parseAiJson(raw)
+  assertReportContentUsable('brief', d)
 
   const s = (key: string, fallback = '') => {
     const val = typeof d[key] === 'string' ? d[key] : fallback
@@ -778,7 +907,7 @@ OUTPUT FORMAT — respond ONLY with valid JSON, no markdown fences, no extra key
     publicationDate,
     briefThesis: s('briefThesis'),
     developments,
-    marketSnapshot: marketSnapshot.map(t => ({ label: `${t.label} (${t.symbol})`, level: fmtTicker(t) })),
+    marketSnapshot: marketSnapshot.map(t => ({ label: `${t.label} (${t.symbol})`, level: formatTickerLevel(t) })),
     marketReadout: s('marketReadout'),
     watchNext,
   })
@@ -786,7 +915,7 @@ OUTPUT FORMAT — respond ONLY with valid JSON, no markdown fences, no extra key
   return { subject, htmlContent }
 }
 
-function buildBriefHtml(p: {
+export function buildBriefHtml(p: {
   publicationDate: string
   briefThesis: string
   developments: Array<{ title: string; body: string }>

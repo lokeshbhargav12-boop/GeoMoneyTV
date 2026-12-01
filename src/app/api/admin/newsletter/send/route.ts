@@ -13,7 +13,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    const { subject, htmlContent, recipients, testEmail } = await req.json()
+    const { subject, htmlContent, recipients, testEmail, reportType } = await req.json()
 
     if (!subject || !htmlContent) {
       return NextResponse.json({ error: 'Subject and content are required' }, { status: 400 })
@@ -22,7 +22,14 @@ export async function POST(req: Request) {
     // Determine recipients for service
     const targetRecipients = testEmail ? testEmail : recipients;
 
-    const result = await sendNewsletter(subject, htmlContent, targetRecipients)
+    // Manual sends from the admin panel mirror the scheduled reports:
+    // same report type recorded; PDF attachment for the Critical Materials and
+    // Weekly reports (the GeoMoney Brief is an email-only product).
+    const normalizedReportType = reportType === 'daily' ? 'daily' : reportType === 'brief' ? 'brief' : 'weekly'
+    const result = await sendNewsletter(subject, htmlContent, targetRecipients, {
+      reportType: normalizedReportType,
+      attachPdf: normalizedReportType !== 'brief',
+    })
 
     return NextResponse.json({
       success: true,
